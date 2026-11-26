@@ -93,6 +93,56 @@ def _z_to(n):
     return np.c_[x, np.cross(n, x), n]
 
 
+# Landmarks by hand (2026-11-19). When `match_holder` names too few checker centres, the
+# averaged stills stand upright on two image planes far behind the bench view, and the operator
+# clicks each named centre. Gui images take no clicks, and an OpenCV/matplotlib window cannot
+# open off the main thread on macOS. viser draws an image on its local XY plane, turned pi about
+# x, with a flipY texture (client ThreeAssets.tsx, useAsyncTexture.ts). So in the image's own
+# frame, column u runs along +x and row v along +y. PICK_R stands that frame up in the z-up
+# scene: u along world +x, v (rows, downward) along world -z, facing a viewer on world -y.
+PICK_R = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]])
+PICK_Y_MM = -4000.0      # far behind VIEW_FROM_MM, so the planes never show in the bench view
+PICK_GAP_PX = 40         # between A and B; display only
+SNAP_PX = 12.0           # GUESS: a click this close to a detected centre takes the detector's pixel
+
+
+def _pick_centres(sizes):
+    """Scene centres (1 scene mm per pixel) of the A and B pick planes, A on the left."""
+    (wa, _), (wb, _) = sizes
+    return [np.array([-(wa + PICK_GAP_PX) / 2, PICK_Y_MM, 0.0]),
+            np.array([(wb + PICK_GAP_PX) / 2, PICK_Y_MM, 0.0])]
+
+
+def _click_pixel(origin, direction, sizes):
+    """(view index, [u, v]) where a click ray meets a pick plane, or None off both images."""
+    o, d = np.asarray(origin, float), np.asarray(direction, float)
+    if abs(d[1]) < 1e-9 or (PICK_Y_MM - o[1]) / d[1] <= 0:
+        return None
+    hit = o + (PICK_Y_MM - o[1]) / d[1] * d
+    for k, (c, (w, h)) in enumerate(zip(_pick_centres(sizes), sizes)):
+        u, v = (PICK_R.T @ (hit - c))[:2] + [w / 2, h / 2]
+        if 0 <= u < w and 0 <= v < h:
+            return k, [float(u), float(v)]
+    return None
+
+
+def _snap(uv, cands, gray):
+    """A click as a checker-centre pixel, with how it was got (kept as evidence): the nearest
+    detected centre within SNAP_PX; else cornerSubPix from the click, if it stays within 5 px;
+    else the raw click. fit_holder's reprojection gate still decides whether any of it is good."""
+    uv = np.asarray(uv, float)
+    if len(cands):
+        c = np.asarray(cands, float)
+        d = np.linalg.norm(c - uv, axis=1)
+        if d.min() <= SNAP_PX:
+            return c[d.argmin()].tolist(), "snapped to detected centre"
+    pt = uv.astype(np.float32).reshape(1, 1, 2)
+    cv2.cornerSubPix(gray, pt, (5, 5), (-1, -1), (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_COUNT, 40, 0.01))
+    if np.linalg.norm(pt.ravel() - uv) <= 5.0:
+        return pt.ravel().astype(float).tolist(), "click refined by cornerSubPix"
+    return uv.tolist(), "raw click (no corner within 5 px)"
+
+
 class ViserSink:
     """`sources.Sink` stand-in for `capture`: its A|B view split into the two camera images
     in the side panel; the Calibrate button's second press = q."""
@@ -180,12 +230,16 @@ class App:
             self.cal_choice.on_update(lambda _: setattr(self, "_cal_pick", self.cal_choice.value))
             button("calibrate", lambda _: self.events["done" if self.calibrating else "calibrate"].set())
             button("setup")
+            self.pick_by_hand = s.gui.add_checkbox(
+                "Check platform landmarks by hand", False,
+                hint="Detect setup always asks for clicks when fewer than 4 points per camera are "
+                     "named; tick this to review and correct the automatic names as well.")
+        self._pick = None
         # Camera views live in the side panel only, one per row at full panel width, under
         # Setup (operator 2026-11-15); the main display is always the 3D scene.
         self.cams = [s.gui.add_image(np.zeros((400, 640, 3), np.uint8), label=f"Camera {t}", format="jpeg")
                      for t in "AB"]
         with s.gui.add_folder("2 · Run"):
-            self.note = s.gui.add_text("Run note (saved by Save local / Save to Drive)", "", multiline=True)
             self._labels_gui(s)
             button("run")
             self.stop_rec = s.gui.add_button("Stop recording early (coils off, saves)", disabled=True, color="red")
@@ -288,11 +342,14 @@ class App:
         cats = read_json(LABEL_PRESETS)["categories"]
         self.labels = {cat: [] for cat in cats}
         self.label_groups = {}
-        with s.gui.add_folder("Labels (click to toggle; saved with the note)"):
+        with s.gui.add_folder("Tags (click to toggle) + custom message"):
             for cat, opts in cats.items():
                 group = s.gui.add_button_group(cat, tuple(opts))
                 group.on_click(lambda e, cat=cat: self.toggle_label(cat, e.target.value))
                 self.label_groups[cat] = (group, tuple(opts))
+            # Free text under the tags (operator 2026-11-19: four tags, the rest typed); it is
+            # the run note, saved by Save local / Save to Drive.
+            self.note = s.gui.add_text("Custom message", "", multiline=True)
 
     def toggle_label(self, cat, clicked):
         name, picks = clicked.removeprefix(TICK), self.labels[cat]
@@ -342,7 +399,9 @@ class App:
         if self.player is not None:
             self._advance()
         if self.src is not None:
-            self.preview()
+            # light while the post-take check runs: it decodes both videos and the full
+            # preview competes with it for CPU (2026-11-19: 33-53 s in the app vs 13 s alone)
+            self.preview(light=not self.analysis_done)
         elif self.player is None:
             time.sleep(.05)
         if ui:
@@ -363,13 +422,59 @@ class App:
         if time.monotonic() - getattr(self, "_shown", 0) < (1.0 if light else .2):
             return
         self._shown = time.monotonic()
+        axis = self._live_axis(frames)
         if light:
-            self.show_pair(frames, 320)
+            self.show_pair(self._draw_axis(frames, axis), 320)
             return
         marked = self.annot is not None or self.bench.leds[0] is not None
-        self.show_pair(self._annotate(frames) if marked else frames)
+        self.show_pair(self._draw_axis(self._annotate(frames) if marked else frames, axis))
         for frustum, f in zip(self.frusta, frames):
             frustum.image = _rgb([f], 160)
+
+    def _live_axis(self, frames):
+        """The rotor axis from this pair, at the preview's rate (5 Hz, 1 Hz while recording):
+        `axis_pose` on each robot ROI (the whole frame before a platform fit) against a
+        running low-percentile plate (`disc_pose.LowPlate`). A robot that never moves fades
+        into its plate, exactly as offline (`_plates`); spinning or flying, it segments.
+        Returns (xyz_mm, axis) in camera A, or None. Display only, nothing is saved."""
+        from LLM.axis_pose import _view, AXIS_DRAW_MM
+        from controller.pose import axis_pose as core
+        from controller.pose.disc_pose import LowPlate
+        if self.bench.calibration is None or any(f is None for f in frames):
+            return None
+        h, w = frames[0].shape[:2]
+        rois = [tuple(self.robot_roi[t]) if self.robot_roi else (0, 0, w, h) for t in "AB"]
+        if getattr(self, "_axis_plates", (None,))[0] != rois:     # new ROI or first call
+            # step 4: converges in ~60 preview updates (12 s) instead of 255
+            self._axis_plates, self._axis_ref = (rois, [LowPlate(step=4.0) for _ in rois]), None
+        ms = []
+        for f, (x, y, rw, rh), plate in zip(frames, rois, self._axis_plates[1]):
+            bg = plate.update(f[y:y + rh, x:x + rw])
+            if bg is None:
+                ms.append(None)
+                continue
+            full = np.zeros_like(f)
+            full[y:y + rh, x:x + rw] = bg
+            ms.append(_view(f, full, (x, y, rw, rh), core.THRESH)[0])
+        rig = self._rig()
+        pose = core.pose(rig.cameras, ms, core.UP if self._axis_ref is None else self._axis_ref)
+        self._axis_ref = None if pose is None else pose[1]
+        mesh = getattr(self, "_axis_mesh", None)
+        if mesh is None:
+            import trimesh
+            bar = trimesh.creation.cylinder(radius=1.5, height=AXIS_DRAW_MM)
+            bar.visual.face_colors = (0, 220, 255, 255)
+            mesh = self._axis_mesh = self.server.scene.add_mesh_trimesh("/live_axis", bar, visible=False)
+        mesh.visible = pose is not None
+        if pose is not None:
+            mesh.position = self._world(pose[0])
+            mesh.wxyz = _wxyz(_z_to(self._world(pose[1], vector=True)))
+        return None if pose is None else (rig, pose[0], pose[1])
+
+    @staticmethod
+    def _draw_axis(views, axis):
+        from LLM.axis_pose import draw_axis
+        return views if axis is None else draw_axis(views, *axis)
 
     def loop(self):
         try:
@@ -441,7 +546,15 @@ class App:
         if c.get("exposure_s") or c.get("auto_exposure"):
             uvc.configure(c.get("exposure_s"), c.get("gain", 100), auto_exposure=c.get("auto_exposure", False))
         _, frames = self.frame()
-        self.say("**Cameras connected.** Frame mean/max " + ", ".join(f"{f.mean():.0f}/{f.max()}" for f in frames)
+        # The delivered rate, because nothing else shows it before a take: 2026-11-18 the
+        # ELPs were reported at 210 fps for a 1280x800 @ 120 session (sources.force_avf_format).
+        n0, t0 = [c.n_grabbed for c in self.src.sources], time.monotonic()
+        time.sleep(1.0)
+        rates = [(c.n_grabbed - n) / (time.monotonic() - t0) for c, n in zip(self.src.sources, n0)]
+        off = any(abs(r / c["fps"] - 1) > .1 for r in rates)
+        self.say("**Cameras connected.** Delivered " + "/".join(f"{r:.0f}" for r in rates) + f" fps (asked {c['fps']:g})"
+                 + (" -- **WRONG MODE: reconnect before calibrating or recording.** " if off else ". ")
+                 + "Frame mean/max " + ", ".join(f"{f.mean():.0f}/{f.max()}" for f in frames)
                  + " (healthy ~59/82, max 235). "
                  + ("Detect setup next." if self.bench.calibration else
                     "No calibration loaded: Calibrate, or pick one under Calibration."))
@@ -628,17 +741,42 @@ class App:
         self.say(f"**Searching** rope x holder ({len(cands[0])}/{len(cands[1])} checker candidates)…")
         from LLM.record.panel import run_while
         up, rope, obs, info = run_while(lambda: find_rope_and_holder(rig, mean, cands, layout), self.preview)
+        if min((len(v) for v in (obs or {}).values()), default=0) < 4:
+            # Dark scene: the side marks peak at ~31/255 (2026-11-19, 8 ms, gain 100), under
+            # the ring test's 35-level contrast. Local equalisation for DETECTION only (the
+            # fit reads the same pixel positions) named 6/4 on one of three saved stills and
+            # fit at 0.87 px; light/gain is the real fix. fit_holder's limits still decide.
+            clahe = cv2.createCLAHE(clipLimit=4.0, tileGridSize=(16, 16))
+            cands = [[c["center_px"] for c in detect_checker_centers(clahe.apply(img), max_candidates=MAX_CORNERS)]
+                     for img in mean]
+            self.say(f"**Dark marks:** retrying on equalised images ({len(cands[0])}/{len(cands[1])} candidates)…")
+            up, rope, obs, info = run_while(lambda: find_rope_and_holder(rig, mean, cands, layout), self.preview)
         self._overlay(mean, cands, rope, obs)
         if up is None:
             raise ValueError(f"no thin vertical line in both views (per view: {info['lines']}); is the rope lit "
                              f"and in frame?")
-        T, report = fit_holder(rig, layout, obs)        # raises with its reason; the overlay shows why
+        counts = [len((obs or {}).get(t, {})) for t in "AB"]
+        manual, picks = self.pick_by_hand.value or min(counts) < 4, None
+        why = f"Automatic naming found {counts[0]} (A) / {counts[1]} (B) points."
+        while True:
+            if manual:      # the operator names the points; fit_holder still gates the result
+                obs, picks = self._pick_landmarks(mean, cands, obs, why)
+                self._overlay(mean, cands, rope, obs)
+            try:
+                T, report = fit_holder(rig, layout, obs)    # raises with its reason; the overlay shows why
+                break
+            except ValueError as exc:
+                if not manual:
+                    raise
+                why = f"**Fit refused:** {exc}. Correct or add points, then fit again."
         tilt = float(np.degrees(np.arccos(np.clip(T[:3, 2] @ up, -1, 1))))
         origin = layout.get("bearing_center_fixture_mm") or layout["mounting_boss"]["axis_xy_mm"] + [0.0]
         world = build_world_frame(T[:3, :3] @ origin + T[:3, 3], up, T[:3, :3] @ layout["x_hint_fixture"])
         world["evidence"] = dict(method="viser_app_rope_x_holder", session_id=b.session["session_id"],
                                  camera=b.camera, rig_sha256=sha256(b.calibration), fixture_fit=report,
                                  match=info, T_camera_A_from_fixture=T.tolist(), holder_tilt_from_rope_deg=tilt,
+                                 landmark_naming="operator clicks" if picks else "automatic (match_holder)",
+                                 landmark_picks=picks,
                                  rope_image_ends={t: r["ends"] for t, r in zip("AB", rope)},
                                  origin="surveyed bearing" if layout.get("bearing_center_fixture_mm") else
                                  "mounting-boss axis, UNSURVEYED", physical_accuracy_validated=False,
@@ -654,10 +792,104 @@ class App:
             client.camera.position, client.camera.look_at = VIEW_FROM_MM, (0.0, 0.0, 40.0)
         fitted = (f"**Platform fitted:** {sum(map(len, obs.values()))} keypoints, rms {report['rms_px']:.2f} px; "
                  f"holder tilt from rope {tilt:.1f} deg; origin {world['evidence']['origin']}"
-                 + (". **Yaw ambiguous** (ID dots not separated): x may be off by 90 deg" if info["ambiguous"] else "")
+                 + ("; landmarks named by hand" if picks else
+                    ". **Yaw ambiguous** (ID dots not separated): x may be off by 90 deg" if info["ambiguous"] else "")
                  + ". Camera images: grey candidates, yellow named, orange rope, green robot ROI."
                  " Frozen from here: nothing is re-fitted during a run.")
         return fitted
+
+    # ---- landmarks by hand ------------------------------------------------------------
+    def _pick_landmarks(self, mean, cands, obs, why):
+        """Ask the operator to name holder checker centres by clicking the averaged stills.
+        Blocks, pumping the preview, until Fit or Cancel. Returns (obs, picks): `obs` as
+        fit_holder takes it, `picks` with each pixel's provenance for the world-frame evidence."""
+        self._pick_open(mean, cands, obs, why)
+        try:
+            while not self._pick["done"].is_set():
+                self.preview()
+                time.sleep(.02)
+        finally:
+            cancelled = self._pick["cancelled"]
+            picks = self._pick_close()
+        if cancelled:
+            raise ValueError("landmark picking cancelled; Detect setup starts again")
+        return {t: {n: p["px"] for n, p in v.items()} for t, v in picks.items()}, picks
+
+    def _pick_open(self, mean, cands, obs, why):
+        s = self.server
+        names = tuple(sorted(read_json(HOLDER_LAYOUT)["points"]))
+        sizes = [(m.shape[1], m.shape[0]) for m in mean]
+        grays = [m if m.ndim == 2 else cv2.cvtColor(m, cv2.COLOR_BGR2GRAY) for m in mean]
+        picks = {t: {n: dict(px=list(map(float, uv)), method="automatic (match_holder)")
+                     for n, uv in (obs or {}).get(t, {}).items()} for t in "AB"}
+        planes = [s.scene.add_image(f"/landmark_pick/{t}", np.zeros((h, w, 3), np.uint8), w, h,
+                                    position=c, wxyz=_wxyz(PICK_R), format="jpeg", cast_shadow=False,
+                                    receive_shadow=False)
+                  for t, c, (w, h) in zip("AB", _pick_centres(sizes), sizes)]
+        with s.gui.add_folder("Platform landmarks", order=0) as folder:
+            prompt = s.gui.add_markdown("")
+            name = s.gui.add_dropdown("Landmark to place", names, initial_value=names[0])
+            remove = s.gui.add_button("Remove this landmark (A and B)")
+            fit = s.gui.add_button("Fit with these points", color="green")
+            cancel = s.gui.add_button("Cancel")
+        self._pick = dict(mean=mean, cands=cands, grays=grays, sizes=sizes, names=names, picks=picks,
+                          planes=planes, folder=folder, prompt=prompt, name=name, fit=fit, why=why,
+                          done=threading.Event(), cancelled=False)
+        remove.on_click(lambda _: (picks["A"].pop(name.value, None), picks["B"].pop(name.value, None),
+                                   self._pick_refresh()))
+        fit.on_click(lambda _: self._pick["done"].set())
+        cancel.on_click(lambda _: (self._pick.update(cancelled=True), self._pick["done"].set()))
+        s.scene.on_click()(lambda e: self._pick_click(e.ray_origin, e.ray_direction))
+        width = sum(w for w, _ in sizes) + PICK_GAP_PX
+        for client in s.get_clients().values():     # face the planes; the bench view comes back on close
+            client.camera.position = (0.0, PICK_Y_MM - 0.9 * width, 0.0)
+            client.camera.look_at = (0.0, PICK_Y_MM, 0.0)
+        self._pick_refresh()
+
+    def _pick_click(self, origin, direction):
+        """One click: the selected name goes to the snapped pixel in the clicked view, then the
+        dropdown moves on to the next name that view lacks."""
+        p = self._pick
+        hit = None if p is None else _click_pixel(origin, direction, p["sizes"])
+        if hit is None:
+            return
+        k, uv = hit
+        tag, name = "AB"[k], p["name"].value
+        px, method = _snap(uv, p["cands"][k], p["grays"][k])
+        view = p["picks"][tag]
+        for other in [n for n, q in view.items() if n != name and np.hypot(*np.subtract(q["px"], px)) < 2.0]:
+            del view[other]     # one centre carries one name: re-clicking it renames it
+        view[name] = dict(px=px, method=method, click=uv)
+        later = p["names"][p["names"].index(name) + 1:] + p["names"]
+        p["name"].value = next((n for n in later if n not in view), name)
+        self._pick_refresh()
+
+    def _pick_refresh(self):
+        p = self._pick
+        obs = {t: {n: q["px"] for n, q in v.items()} for t, v in p["picks"].items()}
+        self.annot = dict(cands=p["cands"], rope=(self.annot or {}).get("rope"), obs=obs)
+        views = self._annotate(p["mean"])
+        for plane, view in zip(p["planes"], views):
+            plane.image = cv2.cvtColor(view, cv2.COLOR_BGR2RGB)
+        self.show_pair(views)
+        n = [len(obs[t]) for t in "AB"]
+        p["fit"].disabled = min(n) < 4
+        p["prompt"].content = (
+            f"**Name the platform landmarks.** {p['why']}\n\n"
+            "The view has moved to the two averaged stills (A left, B right). Choose a landmark, then "
+            "click its checker centre in either image. A click snaps to a detected centre (grey circle) "
+            f"within {SNAP_PX:.0f} px; yellow marks are named. Use at least 4 per camera, not all in "
+            f"one line. Names follow HOLDER_MARKERS.md: the ID dots give the block P1-P4, and X/Y face "
+            f"and L/H height have to be read off the holder.\n\nNamed: **A {n[0]}**, **B {n[1]}**.")
+
+    def _pick_close(self):
+        p, self._pick = self._pick, None
+        self.server.scene.remove_click_callback()
+        self.server.scene.remove_by_name("/landmark_pick")
+        p["folder"].remove()
+        for client in self.server.get_clients().values():
+            client.camera.position, client.camera.look_at = VIEW_FROM_MM, (0.0, 0.0, 40.0)
+        return p["picks"]
 
     @staticmethod
     def _rope_point(lines, rig, near):
@@ -1217,6 +1449,36 @@ def _self_check():
                 app.server.stop()
         else:
             print("  autoload not checked: the synthetic rig is", read_json(saved).get("image_size"))
+    # Landmarks by hand: click rays through the pick planes name the synthetic holder's centres,
+    # 4 px off target, snap back onto the detector's pixels, and the fit returns the true pose.
+    from LLM.analyse.holder_geometry import fit_holder
+    hrig, hlayout, seen, htruth = holder_scene()
+    with tempfile.TemporaryDirectory() as tmp:
+        app = App(None, runs=Path(tmp), viser_port=0)
+        try:
+            app._pick_open([np.full((800, 1280), 90, np.uint8)] * 2, [list(seen[t].values()) for t in "AB"],
+                           {"A": {}, "B": {}}, "self-check")
+            sizes, eye = app._pick["sizes"], np.array([30.0, PICK_Y_MM - 3000.0, -20.0])
+            assert app._pick["fit"].disabled, "Fit stays greyed below 4 points per camera"
+            assert _click_pixel(eye, [0.0, 1.0, 5.0], sizes) is None, "a click above both images names nothing"
+            for k, tag in enumerate("AB"):
+                for name, (u, v) in seen[tag].items():
+                    app._pick["name"].value = name
+                    target = _pick_centres(sizes)[k] + PICK_R @ [u + 4 - sizes[k][0] / 2, v - sizes[k][1] / 2, 0]
+                    app._pick_click(eye, target - eye)
+            assert not app._pick["fit"].disabled
+            picks = app._pick_close()
+            assert app._pick is None
+        finally:
+            app.server.stop()
+    hobs = {t: {n: p["px"] for n, p in v.items()} for t, v in picks.items()}
+    assert all(np.allclose(hobs[t][n], seen[t][n]) for t in "AB" for n in seen[t]), "snapped onto the detector"
+    assert {p["method"] for v in picks.values() for p in v.values()} == {"snapped to detected centre"}
+    assert np.allclose(fit_holder(hrig, hlayout, hobs)[0], htruth, atol=1e-2), "named by clicks, fitted true"
+    corner = np.zeros((80, 80), np.uint8)       # a checker X-junction at (40, 40), nothing detected
+    corner[:40, :40] = corner[40:, 40:] = 220
+    px, how = _snap([42.6, 38.2], [], cv2.GaussianBlur(corner, (5, 5), 1.0))
+    assert how.startswith("click refined") and np.hypot(px[0] - 39.5, px[1] - 39.5) < 0.6, (px, how)
     from LLM.record.panel import run_while
     pumped = []
     assert run_while(lambda: (time.sleep(.3), 7)[1], lambda: (pumped.append(1), time.sleep(.01))) == 7

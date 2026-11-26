@@ -102,28 +102,28 @@ def _label(rig, layout, cand, T, tol_px):
 
 
 def match_holder(rig, cand_a, cand_b, layout, up, *, images=None, epipolar_px=2.0,
-                 reproject_px=3.0, coarse_px=8.0, yaw_step_deg=3.0, min_named=6):
-    """Name unlabelled checker centres by fitting the CAD points, z held on `up`.
+                 reproject_px=3.0, coarse_px=8.0, tol_mm=3.0, min_named=2):
+    """Name unlabelled checker centres by registering TRIANGULATED marks to the CAD, z on `up`.
 
-    The detector finds the targets but cannot tell them apart (`identity_method`).
-    Candidates paired across the views (epipolar, mutual best) and triangulated are
-    the anchors: each anchor x CAD point x yaw (CAD +Z on the plumb `up`, so 4 DOF)
-    poses the holder, and the pose is scored by projecting ALL CAD points into BOTH
-    views and counting single-view candidates within `coarse_px`. One anchor is
-    enough. Scoring in 3D needed >= 3 triangulated points, and on 2026-11-05 camera B
-    found only 5 candidates against A's 11 (its auto exposure brightened under a new
-    black cloth), 2 triangulated, and the fit refused. `coarse_px` covers the yaw step
-    at ~70 mm from the anchor; a level holder to ~2 deg is assumed (a guess).
+    The detector finds the targets but cannot tell them apart (`identity_method`). Every A x B
+    candidate pair within ``epipolar_px`` of each other's epipolar line is triangulated (gated at
+    ``reproject_px``); all of them, not only mutual-best pairs, since a column of side marks can
+    run along an epipolar line and the wrong partner is then just an outlier. Two 3D points whose
+    vertical and horizontal separations match two CAD marks' (to ``tol_mm``) pose the holder
+    (CAD +Z on the plumb `up`: 4 DOF); the pose is scored by the 3D points within ``tol_mm`` of
+    a CAD mark whose face turns toward BOTH cameras, one-to-one in mark, A candidate and B
+    candidate: the stereo names agree in A and B by construction. 2026-11-19: the previous
+    single-view scoring (a projected mark within 8 px of any candidate) named wrong
+    correspondences and the refit failed on reprojection residual (operator). Single-view
+    marks (the side faces, each seen by one camera) are then named from that pose.
 
-    The four posts sit on a 96 mm square, so the targets are 4-fold symmetric about the
-    boss axis and yaw ties at 90 deg steps. Each tied pose is refined by `fit_holder`
-    and the white ID dots (1-4 per post, `layout['id_dots']`) break the tie: with
-    ``images`` the pose whose projected dots are brightest against their ring wins.
-    Without images, or if the dots do not separate them, ``info['ambiguous']`` is True
-    and the yaw is not to be trusted (z and the boss-axis origin are unaffected).
-    Returns ``({'A': {label: uv}, 'B': ...}, info)``.
+    The four posts sit on a 96 mm square, so the targets are 4-fold symmetric about the boss
+    axis and yaw ties at 90 deg steps; the white ID dots (`layout['id_dots']`) break the tie
+    from ``images`` as before, else ``info['ambiguous']``. After `fit_holder` accepts the
+    stereo names, single-view candidates within ``reproject_px`` of the fitted projection are
+    added (stereo names win). Returns ``({'A': {label: uv}, 'B': ...}, info)``.
     """
-    from scipy.spatial import cKDTree
+    import itertools
     cand = [np.asarray(c, float).reshape(-1, 2) for c in (cand_a, cand_b)]
     empty = {'A': {}, 'B': {}}
     if min(len(c) for c in cand) < 1:
@@ -138,56 +138,79 @@ def match_holder(rig, cand_a, cand_b, layout, up, *, images=None, epipolar_px=2.
     lines = xb @ E.T                    # epipolar lines in A, one per B candidate
     dist = np.abs(xa @ lines.T) / np.linalg.norm(lines[:, :2], axis=1) * a.K[0, 0]
     size = rig.meta.get('image_size', [1e9, 1e9])
-    P = []
-    for i in range(len(cand[0])):
-        j = int(np.argmin(dist[i]))
-        if dist[i, j] < epipolar_px and int(np.argmin(dist[:, j])) == i:
-            xyz = _point(cand[0][i], cand[1][j], rig, size, reproject_px, 1)[0]
-            if xyz is not None:
-                P.append(xyz)
-    if not P:
-        return empty, dict(n3d=0, ambiguous=True)
-    P = np.array(P)
+    pairs = []                          # (A index, B index, xyz)
+    for i, j in zip(*np.nonzero(dist < epipolar_px)):
+        xyz = _point(cand[0][i], cand[1][j], rig, size, reproject_px, 1)[0]
+        if xyz is not None:
+            pairs.append((int(i), int(j), xyz))
+    if len(pairs) < 2:
+        return empty, dict(n3d=len(pairs), ambiguous=True)
+    X = np.array([q[2] for q in pairs])
     labels = list(layout['points'])
     Q = np.array([layout['points'][k] for k in labels], float)
     surf = layout.get('surfaces', {})
     N = np.array([(surf.get(k, {}).get('normal') or surf.get(k, {}).get('outward_normal') or [np.nan] * 3)
                   for k in labels], float)
-    trees = [cKDTree(c) for c in cand]
     z = np.asarray(up, float) / np.linalg.norm(up)
     x = np.cross(z, [1.0, 0, 0] if abs(z[0]) < .9 else [0, 1.0, 0]); x /= np.linalg.norm(x)
     R0 = np.c_[x, np.cross(z, x), z]   # CAD z -> up
+
+    def assign(Rq, tq):
+        """Greedy one-to-one stereo labelling of the 3D points under pose (Rq, tq)."""
+        W, Nw = Q @ Rq.T + tq, N @ Rq.T
+        seen = np.all([~(np.einsum('pk,pk->p', cam.position - W, Nw) <= 0) for cam in rig.cameras], axis=0)
+        d = np.linalg.norm(X[:, None] - W[None], axis=2)
+        d[:, ~seen] = np.inf
+        used_l, used_a, used_b, out = set(), set(), set(), []
+        for n, l in zip(*np.unravel_index(np.argsort(d, axis=None), d.shape)):
+            if d[n, l] >= tol_mm:
+                break
+            i, j = pairs[n][:2]
+            if l in used_l or i in used_a or j in used_b:
+                continue
+            used_l.add(l); used_a.add(i); used_b.add(j)
+            out.append((labels[l], i, j, float(d[n, l])))
+        return out
+
+    cad = [(k, l, Q[l] - Q[k]) for k, l in itertools.permutations(range(len(Q)), 2)]
     hypotheses = []
-    for yaw in np.radians(np.arange(0, 360, yaw_step_deg)):
-        c, s_ = np.cos(yaw), np.sin(yaw)
-        Rq = R0 @ np.array([[c, -s_, 0], [s_, c, 0], [0, 0, 1]])
-        Qr, Nr = Q @ Rq.T, N @ Rq.T
-        shifts = (P[:, None, :] - Qr[None, :, :]).reshape(-1, 3)        # every anchor x CAD point
-        X = Qr[None] + shifts[:, None]                                    # (S, points, 3)
-        score, cost = np.zeros(len(shifts)), np.zeros(len(shifts))
-        for cam, tree in zip(rig.cameras, trees):
-            local = (X - cam.position) @ cam.R
-            facing = np.einsum('spk,pk->sp', cam.position - X, Nr)
-            ok = (local[..., 2] > 0) & ~(facing <= 0)                     # NaN normal: no face test
-            uv = cv2.projectPoints(local.reshape(-1, 3), np.zeros(3), np.zeros(3), cam.K, cam.dist)[0]
-            d, _ = tree.query(uv.reshape(-1, 2), distance_upper_bound=coarse_px)
-            hit = ok & np.isfinite(d.reshape(ok.shape))
-            score += hit.sum(1)
-            cost += np.where(hit, d.reshape(ok.shape), 0).sum(1)
-        k = int(np.lexsort((cost, -score))[0])
-        hypotheses.append((int(score[k]), float(cost[k]), np.degrees(yaw), np.r_[np.c_[Rq, shifts[k]], [[0, 0, 0, 1]]]))
-    top = max(h[0] for h in hypotheses)
+    for m, n in itertools.combinations(range(len(X)), 2):
+        dx = X[n] - X[m]
+        dz = float(dx @ z)
+        local = R0.T @ (dx - dz * z)
+        h = float(np.hypot(local[0], local[1]))
+        if h < 5.0:                     # (nearly) vertical pair: no yaw in it (a guess)
+            continue
+        for k, l, q in cad:
+            if abs(q[2] - dz) > tol_mm or abs(np.hypot(q[0], q[1]) - h) > tol_mm:
+                continue
+            yaw = np.arctan2(local[1], local[0]) - np.arctan2(q[1], q[0])
+            c, s_ = np.cos(yaw), np.sin(yaw)
+            Rq = R0 @ np.array([[c, -s_, 0], [s_, c, 0], [0, 0, 1]])
+            tq = X[m] - Rq @ Q[k]
+            named = assign(Rq, tq)
+            hypotheses.append((len(named), sum(e for *_, e in named), np.degrees(yaw) % 360, named,
+                               np.r_[np.c_[Rq, tq], [[0, 0, 0, 1]]]))
+    top = max((h[0] for h in hypotheses), default=0)
     if top < min_named:
-        return empty, dict(n3d=len(P), score=top, ambiguous=True)
+        return empty, dict(n3d=len(X), score=top, ambiguous=True)
     tied = []                           # best of each distinct yaw that reaches the top score
     for h in sorted((h for h in hypotheses if h[0] == top), key=lambda h: h[1]):
-        if all(abs((h[2] - g[0] + 180) % 360 - 180) > 10 for g in tied):   # tied: (yaw, T, obs)
-            obs = _label(rig, layout, cand, h[3], coarse_px)
-            try:                        # refine on its own labels before reading the dots
+        if all(abs((h[2] - g[0] + 180) % 360 - 180) > 10 for g in tied):
+            # The cameras are ~99 deg apart, so each side face is seen by ONE camera and only
+            # the top marks can be stereo pairs (3-4 of them): the triangulated names fix the
+            # pose, and that pose names each view's single-view marks; stereo names win.
+            stereo = {'A': {lab: cand[0][i] for lab, i, _, _ in h[3]},
+                      'B': {lab: cand[1][j] for lab, _, j, _ in h[3]}}
+            T = h[4]
+            more = _label(rig, layout, cand, T, coarse_px)
+            obs = {tag: more[tag] | stereo[tag] for tag in 'AB'}
+            try:                        # refine, then relabel tight
                 T = fit_holder(rig, layout, obs)[0]
-                obs = _label(rig, layout, cand, T, reproject_px)
+                more = _label(rig, layout, cand, T, reproject_px)
+                obs = {tag: more[tag] | stereo[tag] for tag in 'AB'}
             except ValueError:
-                T = h[3]
+                pass
             tied.append((h[2], T, obs))
     dots = np.array([d['center_mm'] for d in layout.get('id_dots', [])], float).reshape(-1, 3)
     evidence = ([_dot_evidence(rig, images, dots, T) for _, T, _ in tied]
@@ -195,8 +218,9 @@ def match_holder(rig, cand_a, cand_b, layout, up, *, images=None, epipolar_px=2.
     order = np.argsort(evidence)[::-1]
     # guess: a 10-grey-level lead is a white dot against a dark face, not noise
     ambiguous = len(tied) > 1 and (len(evidence) < 2 or evidence[order[0]] - evidence[order[1]] < 10)
-    return tied[int(order[0])][2], dict(n3d=len(P), score=top, tied_yaws_deg=[round(y) for y, _, _ in tied],
-                                        dot_evidence=[round(e, 1) for e in evidence], ambiguous=ambiguous)
+    return tied[int(order[0])][2], dict(n3d=len(X), score=top, stereo_named=top,
+                                        tied_yaws_deg=[round(y) for y, _, _ in tied],
+                                        dot_evidence=[round(float(e), 1) for e in evidence], ambiguous=ambiguous)
 
 
 def thin_lines(gray, cam, n=8, max_tilt_deg=40.0, min_px=120, ridge_grey=25):

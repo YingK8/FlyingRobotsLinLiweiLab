@@ -21,7 +21,7 @@ BOARD = BOARDS["10x10_letter_apriltag"]
 
 
 class Bench:
-    def __init__(self, cameras=(1, 0), serial_port=None, *, width=640, height=400, fps=210,
+    def __init__(self, cameras=(1, 0), serial_port=None, *, width=1280, height=800, fps=120,
                  exposure_ms=2.0, gain=100, upside_down=True, backend="auto", codec="auto",
                  board=BOARD, runs=PROJECT / "LLM/runs", resume_session=None):
         """One set of camera settings for every step that opens the cameras: mode, fps,

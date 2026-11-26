@@ -41,6 +41,7 @@
 - **STOP**：停止时发出镜像标记（灭-亮-灭）和 `SYNC_STOP v=2`。
 - **分析**：`analyse()` 在 START 附近找两机中的 LED（`start.find_led`），解出两种标记，
   把相机 A、相机 B 和 ESP 映射到同一实验时钟，t=0 在 LED。有 STOP 标记时还能测出时钟漂移。
+- **手动点选平台标记（viser「Detect setup」，2026-11-19）**：自动命名在任一相机少于 4 个点时，或勾选「Check platform landmarks by hand」时，3D 视图会转到两张平均静止图（A 左、B 右），「Platform landmarks」面板会提示逐个点选。先在下拉框选标记名，再点击其棋盘交点。点击落在已检出中心（灰圈）12 px 内时取检出位置，否则用 `cornerSubPix` 细化，再不行就保留原始点击；每个点的来源记入 `world_frame.json` 的 `evidence.landmark_picks`。每台相机需要至少 4 个、不共线的点，然后按「Fit with these points」。`fit_holder` 的重投影门限照常判断；拟合被拒时会带着原因再次提示。ID 圆点只能区分 P1–P4，X/Y 面和 L/H 高度要对照实物填写（`HOLDER_MARKERS.md`）。
 - **找 LED（viser「Detect setup」第一步）**：IDLE 下发送 `led=code`（不驱动线圈），用 `scene.locate_led` 在两机中解出 LED ID 并保存 ROI；之后的运行用它检查 START 前 LED 是否灭，`analyse()` 默认用 LED 对时（`sync="host"` 仅作标记解不出时的后备）。
 - **没有 E-STOP 按钮（2026-11-15 操作者要求移除）**：运行中用「Stop recording early」；空闲时的停机手段是 `controller/control/safe_off.py`、GPIO14 按钮和关电源。
 - **提前结束录像（「Stop recording early」）**：只在运行中可用。立即发送 `stop`，START 之后再录 5 秒（`panel.POSTROLL_S`；STOP LED 标记要录进视频，也能看到 robot 落下，否则 LED 同步会拒绝这段录像），然后保存。运行中界面只有这一个停止按钮（运行面板不再加自己的按钮和画面）。停止后，录像检查、导入和 LED 同步在后台线程进行（约 10 秒，同一视频只解码一次），按钮立即可用：可以马上写备注；「Reset」/ Playback / Pose 会等后台完成再执行，后台未完成时点「Save local」会在完成后自动保留。

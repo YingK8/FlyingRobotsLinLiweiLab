@@ -1,0 +1,103 @@
+{
+ "note": "theory.md 30.4: climb at half the lock envelope r(f) = 20 Hz/s x I_weakest(f)/I_weakest(150) x (1-(f/250)^2)/(1-(150/250)^2), from the 2026-11-15/16 takes; capture segment first; ends at 195 Hz, where the seated controller (axis_hover.seat) carries the approach to release. Envelope anchors are one inequality and one take: a design to TEST, not a measured limit.",
+ "segments": [
+  {
+   "from_hz": 2.0,
+   "to_hz": 8.0,
+   "seconds": 6.0,
+   "shape": "ease",
+   "k": 2.0
+  },
+  {
+   "from_hz": 8.0,
+   "to_hz": 23.0,
+   "seconds": 6.935,
+   "shape": "poly",
+   "k": 1.0
+  },
+  {
+   "from_hz": 23.0,
+   "to_hz": 38.0,
+   "seconds": 4.71,
+   "shape": "poly",
+   "k": 1.0
+  },
+  {
+   "from_hz": 38.0,
+   "to_hz": 53.0,
+   "seconds": 2.676,
+   "shape": "poly",
+   "k": 1.0
+  },
+  {
+   "from_hz": 53.0,
+   "to_hz": 68.0,
+   "seconds": 2.001,
+   "shape": "poly",
+   "k": 1.0
+  },
+  {
+   "from_hz": 68.0,
+   "to_hz": 83.0,
+   "seconds": 1.644,
+   "shape": "poly",
+   "k": 1.0
+  },
+  {
+   "from_hz": 83.0,
+   "to_hz": 98.0,
+   "seconds": 1.286,
+   "shape": "poly",
+   "k": 1.0
+  },
+  {
+   "from_hz": 98.0,
+   "to_hz": 113.0,
+   "seconds": 1.166,
+   "shape": "poly",
+   "k": 1.0
+  },
+  {
+   "from_hz": 113.0,
+   "to_hz": 128.0,
+   "seconds": 1.331,
+   "shape": "poly",
+   "k": 1.0
+  },
+  {
+   "from_hz": 128.0,
+   "to_hz": 143.0,
+   "seconds": 1.45,
+   "shape": "poly",
+   "k": 1.0
+  },
+  {
+   "from_hz": 143.0,
+   "to_hz": 158.0,
+   "seconds": 1.554,
+   "shape": "poly",
+   "k": 1.0
+  },
+  {
+   "from_hz": 158.0,
+   "to_hz": 173.0,
+   "seconds": 1.901,
+   "shape": "poly",
+   "k": 1.0
+  },
+  {
+   "from_hz": 173.0,
+   "to_hz": 188.0,
+   "seconds": 2.733,
+   "shape": "poly",
+   "k": 1.0
+  },
+  {
+   "from_hz": 188.0,
+   "to_hz": 195.0,
+   "seconds": 1.525,
+   "shape": "poly",
+   "k": 1.0
+  }
+ ]
+}

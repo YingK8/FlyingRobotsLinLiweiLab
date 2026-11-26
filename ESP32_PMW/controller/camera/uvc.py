@@ -151,7 +151,7 @@ def configure(exposure_s, gain, *, auto_exposure=False):
     return apply(exposure_s, gain) if exposure_s is not None else None
 
 
-def meter(exposure_s, gain, width=640, height=400, fps=210, rotate180=True, indices=None,
+def meter(exposure_s, gain, width=1280, height=800, fps=120, rotate180=True, indices=None,
           backend=None, scale=1.0, auto_exposure=False):
     """Live A | B at the given mode and fps, all camera settings manual (`apply`), until q,
     Ctrl-C or a kernel interrupt. For aiming, focusing and lighting: the same frames

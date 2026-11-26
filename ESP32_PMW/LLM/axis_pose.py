@@ -238,3 +238,84 @@ def _plot(df, folder):
     fig.suptitle(f'EXPERIMENTAL axis_pose | {int(df.axis_estimate_valid.sum())}/{len(df)} accepted | no physical validation')
     fig.savefig(folder/'curves.png', dpi=140)
     plt.close(fig)
+
+
+AXIS_DRAW_MM = 60.0     # drawn length of the axis; display only
+
+
+def draw_axis(views, rig, c, a, mm=AXIS_DRAW_MM):
+    """The axis projected into each view: ``mm`` through the centroid ``c`` (camera A)."""
+    from LLM.analyse.holder_geometry import _project
+    out = []
+    for view, cam in zip(views, rig.cameras):
+        view = cv2.cvtColor(view, cv2.COLOR_GRAY2BGR) if view.ndim == 2 else view.copy()
+        p0, p1 = (tuple(int(v) for v in np.rint(e)) for e in _project(cam, [c - a*mm/2, c + a*mm/2]))
+        cv2.line(view, p0, p1, (0, 0, 0), 9)
+        cv2.line(view, p0, p1, (0, 220, 255), 4)
+        cv2.circle(view, tuple(int(v) for v in np.rint(_project(cam, [c])[0])), 7, (0, 0, 255), -1)
+        out.append(view)
+    return out
+
+
+def axis_video(run_dir, calibration_path, out=None, *, robot_rois=None, width=640, progress=None):
+    """``<take>/processed/axis_overlay.mp4``: A|B with the live-preview axis drawn on every
+    saved pair. Same estimate as the app's live overlay (axis_pose on the ROI, the whole
+    frame without one, against a running `LowPlate`), so a rotor that never moves fades
+    into the plate. Display only: no CSV, no validity claim -- `run_axis_pose` is the
+    measurement. Times are host capture times since the first saved pair, not LED zero."""
+    from controller.pose.disc_pose import LowPlate
+    from LLM.analyse.rig import fixed_rig
+    run = Path(run_dir)
+    flight = load_flight(run)
+    rig = fixed_rig(calibration_path, flight['metadata']['camera_config'])[0]
+    w, h = flight['metadata']['decoded_image_sizes']['A']
+    rois = [_roi(robot_rois[t], w, h) if robot_rois else (0, 0, w, h) for t in 'AB']
+    plates = [LowPlate() for _ in rois]
+    t = (np.asarray(flight['times_a']) + np.asarray(flight['times_b'])) / 2
+    out = Path(out or run/'processed'/'axis_overlay.mp4')
+    out.parent.mkdir(parents=True, exist_ok=True)
+    size = (2*width, round(h*width/w))
+    fps = (len(t)-1) / (t[-1]-t[0])     # the measured mean pair rate, so playback is real time
+    writer = cv2.VideoWriter(str(out), cv2.VideoWriter_fourcc(*'avc1'), fps, size)
+    decoders = [cv2.VideoCapture(flight[f'video_{x}']) for x in 'ab']
+    ref, posed = core.UP, 0
+    try:
+        if not writer.isOpened():
+            raise ValueError(f'Cannot write {out}')
+        for k in range(len(t)):
+            frames = [cv2.cvtColor(d.read()[1], cv2.COLOR_BGR2GRAY) for d in decoders]
+            ms = []
+            for f, (x, y, rw, rh), plate in zip(frames, rois, plates):
+                bg = plate.update(f[y:y+rh, x:x+rw])
+                full = None if bg is None else np.zeros_like(f)
+                if full is not None:
+                    full[y:y+rh, x:x+rw] = bg
+                ms.append(None if full is None else _view(f, full, (x, y, rw, rh), core.THRESH)[0])
+            pose = core.pose(rig.cameras, ms, ref)
+            views = frames if pose is None else draw_axis(frames, rig, pose[0], pose[1])
+            ref = core.UP if pose is None else pose[1]
+            posed += pose is not None
+            # no angle printed: core.UP is camera A's image-up, not gravity (a vertical rod reads ~27 deg)
+            label = 'axis' if pose is not None else 'no axis'
+            panel = np.hstack([cv2.resize(v if v.ndim == 3 else cv2.cvtColor(v, cv2.COLOR_GRAY2BGR),
+                                          (width, size[1]), interpolation=cv2.INTER_AREA) for v in views])
+            cv2.putText(panel, f'{k}  t={t[k]-t[0]:.3f}s  {label}', (8, 22),
+                        cv2.FONT_HERSHEY_SIMPLEX, .6, (0, 200, 255), 2)
+            writer.write(panel)
+            if progress is not None and k % 500 == 0:
+                progress(k, len(t))
+    finally:
+        writer.release()
+        for d in decoders:
+            d.release()
+    return {'video': str(out), 'frames': len(t), 'posed': posed}
+
+
+if __name__ == '__main__':
+    # .venv/bin/python -m LLM.axis_pose <take> [<take> ...] [--calibration stereo_rig.json]
+    import sys, json
+    args = sys.argv[1:]
+    cal = args.pop(args.index('--calibration') + 1) if '--calibration' in args else None
+    for take in (a for a in args if a != '--calibration'):
+        path = cal or json.loads((Path(take)/'raw/run_parameters.json').read_text())['calibration']['path']
+        print(take, axis_video(take, path, progress=lambda k, n: print(f'  {k}/{n}', flush=True)), flush=True)

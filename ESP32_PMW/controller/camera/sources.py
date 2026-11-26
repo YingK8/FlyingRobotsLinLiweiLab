@@ -198,6 +198,8 @@ class MonoCamera(Capture):
         if fps:
             self._cap.set(cv2.CAP_PROP_FPS, fps)
         self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        if backend == cv2.CAP_AVFOUNDATION and width and height:
+            force_avf_format(width, height, fps)
 
         self._gray = grayscale
         # Cameras mounted inverted. A 180 deg rotation is a pure pixel permutation --
@@ -513,6 +515,32 @@ def default_backend():
     if sys.platform.startswith("linux"):
         return cv2.CAP_V4L2
     return cv2.CAP_ANY
+
+
+def force_avf_format(width, height, fps=None):
+    """
+    Put every camera offering exactly ``width x height`` into that sensor mode.
+
+        OpenCV's AVFoundation backend has no `setActiveFormat:`: FRAME_WIDTH/HEIGHT only
+        size the output buffer, so the sensor stays in whatever mode the device was left
+        in and frames arrive SCALED to the asked size. 2026-11-18: asked 1280x800 @ 120,
+        the ELPs ran 640x400 @ 210 upscaled, exposure capped at 4.76 ms. `pmw_pose.set_format`
+        sets the mode on the device OpenCV is already streaming (it must run after the
+        session starts, `pose/theory.md` 22.6). Every matching camera, because OpenCV's
+        index and AVFoundation's unique id are not mapped to each other; both ELPs share
+        the mode anyway.
+    """
+
+    try:
+        import pmw_pose
+    except ImportError:
+        print(f"WARNING: pmw_pose not built, so the sensor mode is NOT forced: frames may be "
+              f"another mode scaled to {width}x{height}. `uv sync --extra native`.")
+        return
+    for cam in pmw_pose.list_cameras():
+        uid = cam["unique_id"]
+        if any(f["width"] == width and f["height"] == height for f in pmw_pose.camera_formats(uid)):
+            pmw_pose.set_format(uid, width, height, fps or 0)
 
 
 def resolve_backend(backend=None):

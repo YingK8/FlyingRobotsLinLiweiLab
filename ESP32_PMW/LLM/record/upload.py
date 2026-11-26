@@ -132,10 +132,14 @@ def upload(run, on_staged=None):
         Path(stage, "SOURCE.md").write_text(md)
         if on_staged is not None:
             on_staged()
-        # --checksum: a re-staged video has a new mtime but the same bytes, so it is skipped
+        # --checksum: a re-staged video has a new mtime but the same bytes, so it is skipped.
+        # start_new_session: a kernel restart SIGKILLs its whole process group, which cut a
+        # transfer at 2/20 files (2026-11-19, sync_check_20261119_001416_c5f74b). In its own
+        # session rclone finishes; the dead thread then never removes the stage.
+        # ponytail: that stage leaks in $TMPDIR (~45 MB/take) only on a kernel kill.
         subprocess.run(["rclone", "copy", "--checksum", stage, target,
                         "--drive-root-folder-id", FOLDER_ID, "--transfers", "4",
-                        "--stats-one-line", "--stats", "10s"], check=True)
+                        "--stats-one-line", "--stats", "10s"], check=True, start_new_session=True)
     return target
 
 

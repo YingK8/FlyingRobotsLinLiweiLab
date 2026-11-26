@@ -1,0 +1,16 @@
+{
+ "note": "Takeoff with a slow approach through the release window (hover-axis theory.md 30.8-30.9, 2026-11-19). Capture 1 -> 8 Hz EASE 6 s, linear to 125 Hz at 8.7 Hz/s, then 4 Hz/s to 185 Hz (the 2026-11-19 releases were at 165-175 Hz), no hold: 34.4 s. All coils 100 % so the coil trim (LLM/trims/coil_trim_20261119_202712.json, pick it in the Coil trim dropdown) balances the channels per 20 Hz band.",
+ "duty_scale_pct": 15.0,
+ "parameters": {
+  "f_top_hz": {"mode": "fixed", "value": 185.0},
+  "rate_hz_s": {"mode": "fixed", "value": 8.7},
+  "hold_s": {"mode": "fixed", "value": 0.0},
+  "duty_A_pct": {"mode": "fixed", "value": 100.0},
+  "duty_B_pct": {"mode": "fixed", "value": 100.0},
+  "duty_C_pct": {"mode": "fixed", "value": 100.0},
+  "duty_D_pct": {"mode": "fixed", "value": 100.0},
+  "duty_switch_hz": {"mode": "fixed", "value": 0.0},
+  "approach_from_hz": {"mode": "fixed", "value": 125.0},
+  "approach_rate_hz_s": {"mode": "fixed", "value": 4.0}
+ }
+}

@@ -413,6 +413,53 @@ std::vector<CameraInfo> list_cameras() {
     }
 }
 
+//: Put a camera that SOMEONE ELSE's session is streaming into the exact `w x h` sensor mode.
+//:
+//: For OpenCV's AVFoundation backend, which has no `setActiveFormat:` (cv2 5.0's binary
+//: does not reference the selector): its CAP_PROP_FRAME_WIDTH/HEIGHT only set the output
+//: buffer's size, so the sensor stays in whatever mode the device was left in and the
+//: frames are SCALED to the asked size -- 640x400 @ 210 upscaled to 1280x800, with the
+//: exposure capped at 4.76 ms (2026-11-18). Must be called after that session is running
+//: (`pose/theory.md` 22.6: activeFormat set earlier is overwritten by the preset), and the
+//: read-back is not proof -- the caller checks the delivered rate.
+CameraFormat set_format(const std::string& id, int w, int h, double fps) {
+    @autoreleasepool {
+        NSArray<AVCaptureDevice *>* devs = discover();
+        AVCaptureDevice* dev = find_camera(devs, id);
+        if (!dev)
+            throw std::runtime_error("no camera with id '" + id + "'. Devices:" + device_list_msg(devs));
+        AVCaptureDeviceFormat* fmt = best_format(dev, w, h, nullptr);
+        if (!fmt)
+            throw std::runtime_error("camera '" + id + "' has no " + std::to_string(w) + "x" +
+                                     std::to_string(h) + " format");
+        NSError* err = nil;
+        if (![dev lockForConfiguration:&err])
+            throw std::runtime_error(std::string("lockForConfiguration failed: ") +
+                                     (err ? err.localizedDescription.UTF8String : "?"));
+        objc_guard("setting activeFormat", [&] { dev.activeFormat = fmt; return 0; });
+        if (fps > 0) {
+            CMTime dur = CMTimeMake(1000, int32_t(std::llround(fps * 1000)));
+            for (AVFrameRateRange* r in fmt.videoSupportedFrameRateRanges) {
+                if (CMTimeCompare(dur, r.minFrameDuration) < 0) dur = r.minFrameDuration;
+                if (CMTimeCompare(dur, r.maxFrameDuration) > 0) dur = r.maxFrameDuration;
+            }
+            objc_guard("setting frame duration", [&] {
+                dev.activeVideoMinFrameDuration = dur;
+                dev.activeVideoMaxFrameDuration = dur;
+                return 0;
+            });
+        }
+        [dev unlockForConfiguration];
+        CMVideoDimensions d = CMVideoFormatDescriptionGetDimensions(dev.activeFormat.formatDescription);
+        CameraFormat out;
+        out.width = d.width;
+        out.height = d.height;
+        out.fourcc = fourcc_str(CMFormatDescriptionGetMediaSubType(dev.activeFormat.formatDescription));
+        out.min_fps = out.max_fps = 1.0 / CMTimeGetSeconds(dev.activeVideoMinFrameDuration);
+        return out;
+    }
+}
+
 std::unique_ptr<CameraSource> open_camera(const CameraSpec& spec, int ci, FrameSink* sink) {
     @autoreleasepool {
         NSArray<AVCaptureDevice *>* devs = discover();

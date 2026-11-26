@@ -4658,6 +4658,126 @@ about *compensating* the RLC, 18.18's 29 % asymmetry is an amplitude effect, and
 law around an actuator nobody has characterised is a guessed trim with more code. Chapter
 25's stage S is what would characterise it.
 
+## 28. Two rings: the stand as a bearing stack, and kicks at the rod tip
+
+`controller/control/stand_sim.ipynb`. On branch `kevin/perturbation-analysis`,
+`mount_model.py` (its own chapter 26, which collides with the numbering here) models the
+seated robot against **one** contact point and defers a bearing stack as "two such points".
+This chapter builds the two-point case and pushes the robot out of the stand along the ramp,
+so that a disturbance can be followed from the bearing into flight.
+
+### 28.1 State and contact law
+
+Lateral position of the COM $r = x + i y$ (m), tilt of the principal spin axis
+$\chi = \beta_x + i\beta_y$ (rad), height $z$ (m), and their rates. The spin is synchronous
+with the ramp, $\theta(t) = \int_0^t 2\pi f(t')\,dt'$, with $f(t)$ from `ramp.frequency_at`, and
+$u = e^{i\theta}$. The rod's geometric axis is $n_{geo} = \chi - \gamma u$, and the COM sits $e$
+off the rod axis. Both are body-fixed, so both turn with $u$ (26.1 on the perturbation branch).
+
+The rings are fixed in the lab at heights $h_b = 0$ and $h_t = g$ (the ring gap). Ring
+$i \in \{b, t\}$ sits a distance $l_i = z - h_i$ below the COM. It holds the rod while the tip,
+at $z - L_{tip}$, is still below it. The rod's lateral position at the ring is
+
+$$p_i = r - e\,u - l_i\, n_{geo},$$
+
+and the ring's normal force is a penalty spring past the radial clearance $c$:
+
+$$F_{n,i} = \max\!\big(0,\; k(|p_i| - c) + d\,\dot p_i \cdot \hat p_i\big), \qquad
+F_i = -F_{n,i}\,\hat p_i - \mu F_{n,i}\,\frac{v_{t,i}}{\sqrt{v_{t,i}^2 + \dot z^2 + v_\epsilon^2}}\, i\hat p_i,$$
+
+where $\hat p_i = p_i/|p_i|$, $v_{t,i}$ is the tangential (circumferential) slip velocity at
+ring $i$, and $d = 2\zeta\sqrt{km}$. The same friction law acts **axially**:
+$F_{z,i} = -\mu F_{n,i}\,\dot z/\sqrt{\cdot}$. This is the term that matters at takeoff, because a
+rod pinched between the rings has to slide out against it. A lateral force $F$ applied a
+distance $l$ below the COM puts $-lF$ on the tilt, which is mount_model's convention.
+
+**The rings give a restoring torque without any term being written for one.** A pure tilt
+about the COM moves both ring points by $-l_i\chi$. Both forces then push against that
+displacement, and the torque $-\sum_i l_i F_i$ opposes $\chi$. A tilt about the midpoint
+between the rings moves the two ring points in opposite directions, so the two forces are
+opposite. The notebook's self-check asserts both signs.
+
+### 28.2 Equations of motion
+
+$$m\ddot r = \textstyle\sum_i F_i + F_d + T\chi + k_{grad}\, r - m\beta\dot r$$
+$$m\ddot z = T - W + N + \textstyle\sum_i F_{z,i} - m\beta\dot z$$
+$$I_t\ddot\chi - i I_s\omega\dot\chi = -\textstyle\sum_i l_i F_i - L_{tip}F_d + \tau_d
+  + N(L_{tip}\,n_{geo} + e\,u) + \kappa(\alpha - \chi) - c_t\dot\chi$$
+
+Here $\omega = 2\pi f$. Thrust is $T = W(f/f_{hover})^2$ with $f_{hover} = 101$ Hz (measured).
+$N$ is a penalty floor under the rod tip, which carries $W - T$ until lift-off. Because the
+tip load is offset from the COM, it gives a toppling torque. $F_d$ and $\tau_d$ are the
+disturbance force and torque **at the rod tip**. They act only while the rod is in a ring,
+because they reach the rod through the bearing. Integration is semi-implicit Euler at
+$dt = 2\times10^{-5}$ s ($\sqrt{k/m}\,dt \approx 0.1$). The gyroscopic term is applied as an
+exact rotation of $\dot\chi$, the fix mount_model records: explicit Euler on it is a
+numerical whirl.
+
+### 28.3 What a takeoff passes through
+
+There are three regimes, in order:
+
+1. **Both rings engaged.** The two-point support sets a tilt stiffness of order
+   $k(l_b^2 + l_t^2)$, which is three orders of magnitude above $\kappa$, so the single-pivot
+   conical critical of 26.3 does not exist here.
+2. **Top ring only**, once the tip has climbed past the bottom ring. This is mount_model's
+   single pivot, with $l_t$ shrinking from $L_{tip} - g$ to zero as the robot climbs. It has
+   a forward critical only while $l_t > l_{crit} = \sqrt{(I_s - I_t)/m} = 3.98$ mm. With the
+   default guesses, $l_t$ starts at 4.8 mm, so the climb **sweeps the critical**.
+3. **Free**: open loop under thrust along $\chi$, the field lean $\kappa(\alpha - \chi)$ and the
+   anti-trap $k_{grad}$. The anti-trap e-folds in $\sqrt{m/k_{grad}} = 40$ ms. Each run is
+   therefore ended at a validity box (5 mm lateral, 30 mm up, a guess) instead of being
+   followed metres outside the constants' range.
+
+With the defaults, regime 2 is where the tilt grows: about 0.5 deg seated, about 4-5 deg on
+the single pivot. Every run leaves the box about 60 ms after the tip clears the top ring.
+
+### 28.4 Two results that are the model's, not the rig's
+
+- **The whirl pinches the rod.** With the guessed $e = 20$ um and $\gamma = 1$ deg, the
+  body-fixed 1x whirl presses both rings at several $W$. With $\mu = 0.2$, axial friction then
+  holds the rod against the 0.1 $W$ of net lift just past $f_{hover}$. The tip takes about
+  0.9 s and 12 Hz of ramp to clear 0.5 mm. If the rig behaves like this, release frequency
+  is set by friction and not by $f_{hover}$, and it would vary with every insertion.
+- **A 2 W tip impulse is small next to that whirl.** It moves the seated whirl to a
+  different state with a higher pinch load. It does not set the drift direction. With
+  $e = \gamma = 0$, the kicked runs are exact rotations of one another (asserted), so the kick
+  direction alone sets the drift direction.
+
+### 28.5 What is a guess
+
+Every stand number: ring gap 3 mm, tip 0.5 mm below the bottom ring, $L_{tip} = 7.8$ mm (the
+STL rod's end below the rim plane, with the COM assumed to lie in that plane), clearance
+10 um, $k = 2\times10^3$ N/m, $\zeta = 0.2$, $\mu = 0.2$, $e$, $\gamma$. The friction is
+regularised, so a pinched rod creeps instead of sticking (there is no stick state). There
+is no controller after release and no 16-coil field: $\kappa$ and $k_{grad}$ are constants
+quoted at one operating point. Before any of 28.3-28.4 is read as a prediction, survey the
+ring gap, the tip depth, the clearance and the COM height. Those decide which side of
+$l_{crit}$ the top-ring stage starts on.
+
+### 28.6 Replaying a take against the series
+
+`load_recording(take)` puts a recorded takeoff on the sim's clock and in its frame, so the two
+can be drawn together. Each step matters:
+
+- **Clock.** `axis_pose.csv` carries each camera's host source time, and that is the same
+  clock the LED sync fitted, so `led.map_times` puts it on the experiment clock, where t = 0
+  is the ramp start. The sim is driven by the take's own `ramp.json`, so both curves share
+  one frequency schedule.
+- **Up.** With a `world_frame.json`, up is the plumb. Without one, up is the median axis
+  over the first second of the ramp, with its sign taken toward camera A's image-up
+  (`axis_pose.UP`), because the axis sign is never observed. A test that flipped every
+  synthetic axis caught a datum that took up from the axis sign alone.
+- **Datum.** Lateral position, climb and tilt are all relative to the seated pose. The sim
+  starts on axis, and the robot sits about 1.6 deg crooked, so absolute angles would compare
+  a guess with an offset.
+- **Gaps.** Only `axis_estimate_valid` rows are used. The viewer hides the measured robot
+  when no valid frame lies within 1.5 frame periods, instead of holding the last value.
+
+The position is a silhouette-centroid proxy, not the COM. On 2026-11-19 no take on this
+machine had both an `axis_pose.csv` and a `sync.json`, so the loader has so far been checked
+only against a synthetic take with known motion.
+
 ## Recorded flight START
 
 The `flight` firmware reserves GPIO2's LED for an optical START: dark after setup,

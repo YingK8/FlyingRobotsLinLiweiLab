@@ -43,15 +43,18 @@ def _decode_all(path):
         raise ValueError(f"Cannot decode video: {path}")
     n, size = 0, None
     try:
-        while True:
-            ok, frame = cap.read()
-            if not ok:
-                break
-            current = (frame.shape[1], frame.shape[0])
-            if size is not None and current != size:
-                raise ValueError(f"Frame dimensions change within {path}")
-            size = current
-            n += 1
+        ok, frame = cap.read()
+        if ok:
+            n, size = 1, (frame.shape[1], frame.shape[0])
+            # grab() decodes every frame but skips the BGR conversion: half the time of
+            # read() (2026-11-19, 4285-frame 1280x800 take: 3.5 s vs 7.0 s for A+B). The
+            # count is what this check is for; the size is checked on the first frame and
+            # against the container's header, not per frame.
+            while cap.grab():
+                n += 1
+            header = (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+            if header != size:
+                raise ValueError(f"Frame dimensions change within {path}: {size} vs {header}")
     finally:
         cap.release()
     if not n:

@@ -20,6 +20,7 @@ corrects that.
 Writes LLM/trims/coil_trim_<stamp>.json; never touches a run folder.
 """
 import json
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -35,6 +36,19 @@ F_FROM_HZ = 60.0       # below this the CS spread is noise (IQR 0.19-0.35 at <40
 MIN_CURRENT_A = 0.15   # a sample with any coil under this is CS noise, not a ratio (a guess)
 MIN_RUNS = 3           # a band measured in fewer runs is not trimmed: it holds the band below
 FLOOR_PCT = 50.0       # never trim a coil below this; a guess -- deeper means a broken coil, not a trim
+TELEMETRY_LINE = re.compile(r"freq=([\d.]+) \| I\[A\]: A=([\d.-]+) B=([\d.-]+) C=([\d.-]+) D=([\d.-]+) "
+                            r"\| duty\[%\]: A=([\d.]+) B=([\d.]+) C=([\d.]+) D=([\d.]+)")
+
+
+def current_table_from_telemetry(run):
+    rows = []
+    for line in (Path(run) / "raw/telemetry.jsonl").read_text().splitlines():
+        match = TELEMETRY_LINE.search(json.loads(line)["line"])
+        if match:
+            rows.append([float(value) for value in match.groups()])
+    columns = (["frequency_reported_hz"] + [f"current_{c}_A" for c in COILS]
+               + [f"duty_applied_{c}_pct" for c in COILS])
+    return pd.DataFrame(rows, columns=columns)
 
 
 def samples(runs):
@@ -43,9 +57,14 @@ def samples(runs):
     out = []
     for run in map(Path, runs):
         f = run / "processed/current.csv"
-        if not f.exists():
+        if f.exists():
+            d = pd.read_csv(f)
+        elif (run / "raw/telemetry.jsonl").exists():
+            d = current_table_from_telemetry(run)
+        else:
             continue
-        d = pd.read_csv(f)
+        if d.empty:
+            continue
         cur = [f"current_{c}_A" for c in COILS]
         duty = [f"duty_applied_{c}_pct" for c in COILS]
         d = d[(d.frequency_reported_hz > 0) & (d[duty].min(axis=1) >= 99.5) & (d[cur].min(axis=1) > MIN_CURRENT_A)]
@@ -103,7 +122,8 @@ def commands(trim, f_top_hz):
 
 
 def runs_at_full_duty(root=PROJECT / "LLM/runs"):
-    return sorted(p for p in Path(root).glob("*_2026*") if (p / "processed/current.csv").exists())
+    return sorted(p for p in Path(root).glob("*_2026*")
+                  if (p / "processed/current.csv").exists() or (p / "raw/telemetry.jsonl").exists())
 
 
 def _self_check():

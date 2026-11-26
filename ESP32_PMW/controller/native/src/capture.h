@@ -82,6 +82,9 @@ std::vector<CameraInfo> list_cameras();
 //: Every mode one camera offers. What to look at when `open_camera` refuses a size.
 std::vector<CameraFormat> camera_formats(const std::string& unique_id);
 
+//: Force a camera another session streams into exactly `w x h` at `fps`; returns the read-back.
+CameraFormat set_format(const std::string& unique_id, int w, int h, double fps);
+
 //: A camera that runs itself and pushes into a sink. Opaque so that nothing outside
 //: `capture_avf.mm` has to be Objective-C++.
 class CameraSource {

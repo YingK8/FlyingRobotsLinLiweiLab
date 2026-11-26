@@ -580,6 +580,18 @@ NB_MODULE(pmw_pose, m) {
         return out;
     }, "unique_id"_a, "Every mode one camera offers. What to look at when open refuses.");
 
+    m.def("set_format", [](const std::string& id, int w, int h, double fps) {
+        CameraFormat f = set_format(id, w, h, fps);
+        nb::dict d;
+        d["width"] = f.width;
+        d["height"] = f.height;
+        d["fourcc"] = f.fourcc;
+        d["fps"] = f.max_fps;
+        return d;
+    }, "unique_id"_a, "width"_a, "height"_a, "fps"_a,
+       "Force the sensor mode of a camera another (OpenCV) session is already streaming. "
+       "Returns the read-back, which is not proof: check the delivered rate.");
+
     // ---- the live tracker
     //
     // Every method that returns pose data copies out of the tracker under its mutex and
